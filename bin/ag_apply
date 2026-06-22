@@ -1,0 +1,132 @@
+#!/bin/sh
+#
+# Apply agency permissions for projects
+#
+set -euf ; ( set -o pipefail 2>/dev/null ) && set -o pipefail
+
+#
+# Handle global options here...
+#
+vars_dir=.
+mydir=$(dirname $(readlink -f "$0"))
+export PATH=$PATH:$mydir
+
+while [ $# -gt 0 ]
+do
+  case "$1" in
+    -e) vars_dir="$2" ; shift 2 ;;
+    --vars-dir=*) vars_dir=${1#--vars-dir=} ; shift ;;
+    -chdir=*) cd "${1#-chdir=}" ; shift ;;
+    -chdir|--chdir|-c) cd "$2" ; shift 2 ;;
+    *) break ;;
+  esac
+done
+
+var_files() {
+  local prefix='' pattern='*.tfvars'
+  while [ $# -gt 0 ]
+  do
+    case "$1" in
+    --prefix=*) prefix=${1#--prefix=} ;;
+    --pattern=*) pattern=${1#--pattern=} ;;
+    *) break ;;
+    esac
+    shift
+  done
+  local f IFS="
+"
+  for f in $(find "$@" -mindepth 1 -maxdepth 1 -name "$pattern" )
+  do
+    echo "$prefix$f"
+  done
+}
+
+run() (
+  set -x
+  "$@"
+)
+
+load_env() {
+  [ $# -eq 0 ] && return
+  local i
+  echo -n "Reading.." 1>&2
+  for i in "$@"
+  do
+    echo -n "$i"..
+    . "$i"
+  done
+  echo "DONE"
+}
+stderr() {
+  echo "$@" 1>&2
+}
+# Collect env files
+env=$(
+  for SH in .sh ""
+  do
+    var_files --pattern=".*.env$SH" "$vars_dir"
+    var_files --pattern="*.env$SH" "$vars_dir"
+  done
+)
+
+if [ $# -eq 0 ] ; then
+  if [ -n "$env" ] ; then
+    echo "Usage: $0 json"
+    echo ''
+    echo "Apply agency permissions from json file"
+    echo ''
+    echo Using:
+    [ -n "$env" ] && echo   env-files: $env
+  fi
+  exit 0
+fi
+load_env $env
+
+agencies="
+  cce		cce_admin_trust	te_admin
+  evskms	EVSAccessKMS	kms_adm
+  cesagency cesagency       system_all_160
+"
+
+main() {
+  local i json
+  for i in "$@"
+  do
+    json=$(cat "$i")
+
+    echo "$agencies" | while read ag_flag agency role
+    do
+      ([ -z "$ag_flag" ] || [ -z "$agency" ] || [ -z "$role" ]) && continue
+      stderr "Checking $agency"
+      perms=$(scullery agencies  get "$agency" -f json | jq .project_perms)
+
+      for j in $(echo "$json" | jq -r 'keys[]')
+      do
+        enabled=$(echo "$json" | jq -r ".[\"$j\"][\"$ag_flag\"]")
+	current=$(echo "$perms" | jq -r '. | if has("'"$j"'") then .["'"$j"'"][].name else "" end')
+	if $enabled ; then
+	  if [ x"$current" != x"$role" ] ; then
+	    # We should enable it...
+	    if [ -n "$current" ] ; then
+	      # Wrong role
+	      stderr "Removing $current from $agency on $j"
+	      run scullery agencies revoke "$agency" "$current" "$j"
+	    fi
+	    stderr "Granting $role to $agency on $j"
+	    run scullery agencies grant "$agency" "$role" "$j"
+	  fi
+	else
+	  if [ x"$current" = x"$role" ] ; then
+	    # We should disable
+	    stderr "Revoking $role from $agency on $j"
+	    run scullery agencies revoke "$agency" "$role" "$j"
+	  fi
+	fi
+      done
+    done
+
+
+  done
+}
+
+main "$@"

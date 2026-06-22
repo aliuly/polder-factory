@@ -1,0 +1,14 @@
+#
+# Requirements
+#
+
+git+https://github.com/aliuly/scullery.git@main
+jinja2-cli
+Jinja2
+jinja2-ansible-filters
+
+
+# QA stuff
+ruff
+py-cyclo
+detect-secrets

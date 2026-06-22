@@ -1,0 +1,249 @@
+#!/bin/sh
+#
+#++
+# # Bootstrap
+#
+# Bootstrap script to prepare a [T-Cloud Public][otc] tenant
+# so it can be managed from [Open Tofu][otf].
+#
+# What it does:
+#
+# * set-up an KMS encryption ID
+# * set-up an SSE-KMS encrypted bucket
+#
+# The aim is to have a bucket that can be used to store
+# the [Open Tofu][otf] state, that the HCL configuration
+# of this repo can use
+#
+# # Inputs:
+#
+# | key       | default value             | info                            |
+# |-----------|---------------------------|---------------------------------|
+# | region    | `eu-de`                   | Region where to store the bucket|
+# | key_alias | `tfstate-root`            | Alias for the encryption key    |
+# | bucket    | `tfstate-root-$(uuidgen)` | bucket to store tf state        |
+#
+# It will also read `env` files from the current directory.
+#
+# # Outputs:
+#
+# Backend configuration will be created
+#
+#  [otc]: https://t-cloud-public.com
+#  [otf]: https://opentofu.org/
+#
+#--
+#
+set -euf ; ( set -o pipefail 2>/dev/null ) && set -o pipefail
+
+#
+# Handle global options here...
+#
+vars_dir=.
+mydir=$(dirname $(readlink -f "$0"))
+export PATH=$PATH:$mydir
+
+while [ $# -gt 0 ]
+do
+  case "$1" in
+    -e) vars_dir="$2" ; shift 2 ;;
+    --vars-dir=*) vars_dir=${1#--vars-dir=} ; shift ;;
+    -chdir=*) cd "${1#-chdir=}" ; shift ;;
+    -chdir|--chdir|-c) cd "$2" ; shift 2 ;;
+    *) break ;;
+  esac
+done
+
+var_files() {
+  local prefix='' pattern='*.tfvars'
+  while [ $# -gt 0 ]
+  do
+    case "$1" in
+    --prefix=*) prefix=${1#--prefix=} ;;
+    --pattern=*) pattern=${1#--pattern=} ;;
+    *) break ;;
+    esac
+    shift
+  done
+  local f IFS="
+"
+  for f in $(find "$@" -mindepth 1 -maxdepth 1 -name "$pattern" )
+  do
+    echo "$prefix$f"
+  done
+}
+
+run() {
+  set -x
+  "$@"
+}
+
+load_env() {
+  [ $# -eq 0 ] && return
+  local i
+  echo -n "Reading.." 1>&2
+  for i in "$@"
+  do
+    echo -n "$i"..
+    . "$i"
+  done
+  echo "DONE"
+}
+stderr() {
+  echo "$@" 1>&2
+}
+# Collect env files
+env=$(
+  for SH in .sh ""
+  do
+    var_files --pattern=".*.env$SH" "$vars_dir"
+    var_files --pattern="*.env$SH" "$vars_dir"
+  done
+)
+
+
+if [ $# -eq 0 ] ; then
+  if [ -n "$env" ] ; then
+    echo "Usage: $0 --region=region --key=alias --bucket=bucket --out=backend.hcl"
+    echo ''
+    echo "Options:"
+    echo "* --region : region to store bucket"
+    echo "* --key : encryption key to use"
+    echo "* --bucket: bucket to store state"
+    echo "* --out: backend.hcl file to create"
+    echo ''
+    echo Using:
+    [ -n "$env" ] && echo   env-files: $env
+  fi
+  #~ exit 0
+fi
+load_env $env
+
+region=$(echo "${OS_PROJECT_NAME:=eu-de}" | cut -d_ -f1)
+keyname=tfstate-root
+bucket=tfstate-tenant-
+output="backend.hcl"
+tags='project=root,environment=none'
+
+while [ $# -gt 0 ]
+do
+  case "$1" in
+  --region=*) region=${1#--region=} ;;
+  --region|-R) region="$2" ; shift ;;
+  --key=*) keyname=${1#--key=} ;;
+  --key|-k) keyname="$2" ; shift ;;
+  --bucket=*) bucket=${1#--bucket=} ;;
+  --bucket|-b) bucket="$2" ; shift ;;
+  --out=*) output=${1#--out=} ;;
+  --out|-O) output="$2" ; shift ;;
+  --tags=*) tags=${1#--tags=} ;;
+  --tags|-T) tags="$2" ; shift ;;
+  *) break ;;
+  esac
+  shift
+done
+
+stderr "region: $region"
+stderr "key:    $keyname"
+stderr "bucket: $bucket"
+
+cbucket=$(scullery bucket ls -f json)
+match=$(echo "$cbucket" | jq -r .[].name | awk -vV="$bucket" 'substr($1,1,length(V)) == V')
+
+if [ -z "$match" ] ; then
+  ckms=$(scullery -R "$region" kms ls -f json \
+	| jq --arg val "$keyname" '.[] | select(.key_alias == $val)')
+  if [ -z "$ckms" ] ; then
+    stderr "Creating key $keyname"
+    scullery -R "$region" kms new \
+	--desc "Key used for save tfstate" \
+	"$keyname"
+  else
+    stderr "Found $keyname ($(echo "$ckms" | jq -r .key_id))"
+  fi
+
+  bucketname="$bucket$(uuidgen)"
+  stderr "Creating bucket $bucketname"
+  scullery -R "$region" bucket new --kms-key "$keyname" "$bucketname"
+else
+  stderr "Found bucket $match"
+  bucketname="$match"
+  bregion=$(echo "$cbucket" | jq -r --arg v "$match" '.[] | select(.name == $v).region')
+  if [ x"$bregion" != x"$region" ] ; then
+    stderr "$bucketname: bucket found in \"$bregion\" instead of \"$region\""
+    region="$bregion"
+  fi
+fi
+
+ctags=$(scullery -R "$region" bucket tag "$bucketname" | sort)
+ntags=$(echo "$tags" | tr ',' '\n' | sort)
+
+if [ x"$ctags" != x"$ntags" ] ; then
+  stderr "Updating tags: $tags"
+  scullery -R "$region" bucket untag "$bucketname" \
+	$(echo "$ctags" | cut -d= -f1 | xargs)
+  scullery -R "$region" bucket tag "$bucketname" \
+	$(echo "$ntags" | xargs)
+fi
+
+stderr Tags: $ctags
+
+backend_hcl=$(echo "
+#
+# Configured S3 backend
+#
+bucket                      = \"$bucketname\"
+key                         = \"tenant-root/terraform.tfstate\"
+region                      = \"$region\"
+endpoint                    = \"https://obs.${region}.otc.t-systems.com\"
+skip_credentials_validation = true
+skip_metadata_api_check     = true
+skip_region_validation      = true
+use_path_style              = true
+use_lockfile                = true
+")
+
+
+echo "$backend_hcl" > "$output.$$"
+trap "rm -f $output.$$" EXIT
+
+s3out=$(scullery obs get "$bucketname" "backend.hcl" || :)
+if [ x"$backend_hcl" != x"$s3out" ] ; then
+  stderr "Updating s3://$bucketname/backend.hcl"
+  scullery obs put "$bucketname" "backend.hcl" "$output.$$"
+fi
+
+for ag in \
+	cce_admin_trust:op_svc_cce:"Created by CCE Team" \
+	EVSAccessKMS:op_svc_evs:"Used for EVS encryption" \
+	cesagency:op_svc_ces:"Needed for Cloud Eye  montioring"
+do
+  agname=$(echo "$ag" | cut -d: -f1)
+  principal=$(echo "$ag" | cut -d: -f2)
+  desc=$(echo "$ag" | cut -d: -f3-)
+  data=$(scullery agency get "$agname")
+  [ -n "$data" ] && continue
+
+  stderr "Creating $ag"
+  scullery agency add -d "$desc" "$agname" "$principal"
+done
+
+if [ -f "$output" ] ; then
+  if diff -u "$output" "$output.$$" ; then
+    rm "$output.$$"
+    stderr "$output: OK"
+    exit 0
+  fi
+  stderr -n "$output: file changed, update? (y/N) "
+  read confirm
+  if [[ "$confirm" =~ ^[yY]$ ]] ; then
+    stderr continuing
+  else
+    stderr "Stopped!"
+    exit 1
+  fi
+fi
+echo "$backend_hcl" > "$output"
+stderr "$output: updated"
+
+

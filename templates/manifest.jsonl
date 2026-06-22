@@ -1,0 +1,3 @@
+%{ for key,val in projects }
+${ jsonencode(merge(val,{ "name": key })) }
+%{ endfor }
